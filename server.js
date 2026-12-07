@@ -9992,6 +9992,15 @@ async function ensureDatabase() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS reel_comment_likes (
+      comment_id BIGINT NOT NULL REFERENCES reel_comments(id) ON DELETE CASCADE,
+      user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (comment_id, user_id)
+    )
+  `);
+  await pool.query('CREATE INDEX IF NOT EXISTS reel_comment_likes_user_created_idx ON reel_comment_likes (user_id, created_at DESC)');
   await pool.query('ALTER TABLE reel_comments ADD COLUMN IF NOT EXISTS parent_comment_id BIGINT REFERENCES reel_comments(id) ON DELETE CASCADE');
   await pool.query('ALTER TABLE reel_comments ADD COLUMN IF NOT EXISTS media_data TEXT');
   await pool.query('ALTER TABLE reel_comments ADD COLUMN IF NOT EXISTS media_type VARCHAR(20)');
@@ -19722,14 +19731,16 @@ app.get('/api/reels/:reelId/comments', requireApiAuth, async (request, response)
     if (!reel.rows[0]) return response.status(404).json({ error: 'Reel not found.' });
     const result = await pool.query(
       `SELECT rc.id, rc.user_id, rc.parent_comment_id, rc.body, rc.media_data, rc.media_type, rc.created_at,
-              u.full_name, u.profile_photo, parent_user.full_name AS reply_to_author
+              u.full_name, u.profile_photo, parent_user.full_name AS reply_to_author,
+              (SELECT COUNT(*)::int FROM reel_comment_likes rcl WHERE rcl.comment_id = rc.id) AS like_count,
+              EXISTS (SELECT 1 FROM reel_comment_likes rcl WHERE rcl.comment_id = rc.id AND rcl.user_id = $2) AS liked_by_me
        FROM reel_comments rc
        JOIN users u ON u.id = rc.user_id
        LEFT JOIN reel_comments parent_comment ON parent_comment.id = rc.parent_comment_id
        LEFT JOIN users parent_user ON parent_user.id = parent_comment.user_id
        WHERE rc.reel_id = $1
        ORDER BY rc.created_at`,
-      [reelId]
+      [reelId, request.user.id]
     );
     response.json({
       allowComments: Boolean(reel.rows[0].allow_comments),
@@ -19743,12 +19754,52 @@ app.get('/api/reels/:reelId/comments', requireApiAuth, async (request, response)
         mediaData: row.media_data || '',
         mediaType: row.media_type || '',
         body: row.body,
-        createdAt: row.created_at
+        createdAt: row.created_at,
+        likeCount: Number(row.like_count || 0),
+        likedByMe: Boolean(row.liked_by_me)
       }))
     });
   } catch (error) {
     console.error('Reel comments load failed:', error.message);
     response.status(500).json({ error: 'Could not load comments.' });
+  }
+});
+
+
+app.post('/api/reels/:reelId/comments/:commentId/like', requireApiAuth, async (request, response) => {
+  const reelId = request.params.reelId;
+  const commentId = request.params.commentId;
+  if (!validNumericId(reelId) || !validNumericId(commentId)) {
+    return response.status(400).json({ error: 'Invalid Reel comment.' });
+  }
+  try {
+    await ensureDatabase();
+    const comment = await pool.query(
+      'SELECT id FROM reel_comments WHERE id = $1 AND reel_id = $2 LIMIT 1',
+      [commentId, reelId]
+    );
+    if (!comment.rows[0]) return response.status(404).json({ error: 'Comment not found.' });
+
+    const removed = await pool.query(
+      'DELETE FROM reel_comment_likes WHERE comment_id = $1 AND user_id = $2 RETURNING comment_id',
+      [commentId, request.user.id]
+    );
+    let liked = false;
+    if (!removed.rowCount) {
+      await pool.query(
+        'INSERT INTO reel_comment_likes (comment_id, user_id) VALUES ($1, $2) ON CONFLICT (comment_id, user_id) DO NOTHING',
+        [commentId, request.user.id]
+      );
+      liked = true;
+    }
+    const count = await pool.query(
+      'SELECT COUNT(*)::int AS like_count FROM reel_comment_likes WHERE comment_id = $1',
+      [commentId]
+    );
+    response.json({ ok: true, liked, likeCount: Number(count.rows[0]?.like_count || 0) });
+  } catch (error) {
+    console.error('Reel comment like failed:', error.message);
+    response.status(500).json({ error: 'Could not update comment like.' });
   }
 });
 
@@ -19788,7 +19839,7 @@ app.post('/api/reels/:reelId/comments', requireApiAuth, async (request, response
       profilePhoto: commenter.rows[0]?.profile_photo || '',
       parentCommentId: comment.parent_comment_id ? String(comment.parent_comment_id) : null,
       replyToAuthor, mediaData: comment.media_data || '', mediaType: comment.media_type || '',
-      body: comment.body, createdAt: comment.created_at
+      body: comment.body, createdAt: comment.created_at, likeCount: 0, likedByMe: false
     } });
   } catch (error) {
     if (error.code === '23503') return response.status(404).json({ error: 'Reel or reply target not found.' });
