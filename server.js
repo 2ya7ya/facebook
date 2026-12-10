@@ -9562,6 +9562,16 @@ async function ensureDatabase() {
   await pool.query('ALTER TABLE post_comments ADD COLUMN IF NOT EXISTS media_storage_key VARCHAR(48)');
   await pool.query('ALTER TABLE post_comments ADD COLUMN IF NOT EXISTS media_mime_type VARCHAR(100)');
   await pool.query(`
+    CREATE TABLE IF NOT EXISTS post_comment_likes (
+      comment_id BIGINT NOT NULL REFERENCES post_comments(id) ON DELETE CASCADE,
+      user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (comment_id, user_id)
+    )
+  `);
+  await pool.query('CREATE INDEX IF NOT EXISTS post_comment_likes_user_created_idx ON post_comment_likes (user_id, created_at DESC)');
+
+  await pool.query(`
     CREATE TABLE IF NOT EXISTS notifications (
       id BIGSERIAL PRIMARY KEY,
       user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -9626,6 +9636,16 @@ async function ensureDatabase() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS post_media_comment_likes (
+      comment_id BIGINT NOT NULL REFERENCES post_media_comments(id) ON DELETE CASCADE,
+      user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (comment_id, user_id)
+    )
+  `);
+  await pool.query('CREATE INDEX IF NOT EXISTS post_media_comment_likes_user_created_idx ON post_media_comment_likes (user_id, created_at DESC)');
+
   await pool.query(`
     CREATE TABLE IF NOT EXISTS profile_media_likes (
       owner_user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -17160,6 +17180,31 @@ app.post('/api/posts/:postId/share', requireApiAuth, async (request, response) =
   }
 });
 
+
+app.post('/api/posts/:postId/comments/:commentId/like', requireApiAuth, async (request, response) => {
+  const { postId, commentId } = request.params;
+  if (!validNumericId(postId) || !validNumericId(commentId)) return response.status(400).json({ error: 'Invalid comment.' });
+  try {
+    await ensureDatabase();
+    const found = await pool.query('SELECT id FROM post_comments WHERE id=$1 AND post_id=$2 LIMIT 1', [commentId, postId]);
+    if (!found.rowCount) return response.status(404).json({ error: 'Comment not found.' });
+    const existing = await pool.query('SELECT 1 FROM post_comment_likes WHERE comment_id=$1 AND user_id=$2 LIMIT 1', [commentId, request.user.id]);
+    let liked;
+    if (existing.rowCount) {
+      await pool.query('DELETE FROM post_comment_likes WHERE comment_id=$1 AND user_id=$2', [commentId, request.user.id]);
+      liked = false;
+    } else {
+      await pool.query('INSERT INTO post_comment_likes (comment_id,user_id) VALUES ($1,$2) ON CONFLICT DO NOTHING', [commentId, request.user.id]);
+      liked = true;
+    }
+    const count = await pool.query('SELECT COUNT(*)::int AS count FROM post_comment_likes WHERE comment_id=$1', [commentId]);
+    response.json({ ok:true, liked, likeCount:Number(count.rows[0].count) });
+  } catch (error) {
+    console.error('Post comment like failed:', error.message);
+    response.status(500).json({ error:'Could not update comment like.' });
+  }
+});
+
 app.get('/api/posts/:postId/comments', requireApiAuth, async (request, response) => {
   const postId = request.params.postId;
   if (!validNumericId(postId)) return response.status(400).json({ error: 'Invalid post.' });
@@ -17170,14 +17215,16 @@ app.get('/api/posts/:postId/comments', requireApiAuth, async (request, response)
     const result = await pool.query(
       `SELECT pc.id, pc.user_id, pc.parent_comment_id, pc.body, pc.media_data, pc.media_type,
               pc.media_storage_key, pc.media_mime_type, pc.created_at,
-              u.full_name, u.profile_photo, parent_user.full_name AS reply_to_author
+              u.full_name, u.profile_photo, parent_user.full_name AS reply_to_author,
+              (SELECT COUNT(*)::int FROM post_comment_likes pcl WHERE pcl.comment_id = pc.id) AS like_count,
+              EXISTS (SELECT 1 FROM post_comment_likes pcl WHERE pcl.comment_id = pc.id AND pcl.user_id = $2) AS liked_by_me
        FROM post_comments pc
        JOIN users u ON u.id = pc.user_id
        LEFT JOIN post_comments parent_comment ON parent_comment.id = pc.parent_comment_id
        LEFT JOIN users parent_user ON parent_user.id = parent_comment.user_id
        WHERE pc.post_id = $1
        ORDER BY pc.created_at`,
-      [postId]
+      [postId, request.user.id]
     );
     response.json({ comments: result.rows.map(row => ({
       id: String(row.id),
@@ -17190,7 +17237,9 @@ app.get('/api/posts/:postId/comments', requireApiAuth, async (request, response)
       mediaUrl: row.media_type === 'image' && (row.media_storage_key || row.media_data) ? `/api/posts/${encodeURIComponent(String(postId))}/comments/${encodeURIComponent(String(row.id))}/media` : '',
       mediaType: row.media_type || '',
       body: row.body,
-      createdAt: row.created_at
+      createdAt: row.created_at,
+      likeCount: Number(row.like_count || 0),
+      likedByMe: Boolean(row.liked_by_me)
     })) });
   } catch (error) {
     console.error('Post comments load failed:', error.message);
@@ -17489,6 +17538,33 @@ app.post('/api/posts/:postId/media/:mediaIndex/share', requireApiAuth, async (re
   }
 });
 
+
+app.post('/api/posts/:postId/media/:mediaIndex/comments/:commentId/like', requireApiAuth, async (request, response) => {
+  const { postId, commentId } = request.params;
+  const mediaIndex = Number(request.params.mediaIndex);
+  if (!validNumericId(postId) || !validNumericId(commentId) || !Number.isInteger(mediaIndex) || mediaIndex < 0) return response.status(400).json({ error:'Invalid post media comment.' });
+  try {
+    await ensureDatabase();
+    if (!(await postMediaExists(postId, mediaIndex))) return response.status(404).json({ error:'Post media not found.' });
+    const found = await pool.query('SELECT id FROM post_media_comments WHERE id=$1 AND post_id=$2 AND media_index=$3 LIMIT 1', [commentId, postId, mediaIndex]);
+    if (!found.rowCount) return response.status(404).json({ error:'Comment not found.' });
+    const existing = await pool.query('SELECT 1 FROM post_media_comment_likes WHERE comment_id=$1 AND user_id=$2 LIMIT 1', [commentId, request.user.id]);
+    let liked;
+    if (existing.rowCount) {
+      await pool.query('DELETE FROM post_media_comment_likes WHERE comment_id=$1 AND user_id=$2', [commentId, request.user.id]);
+      liked = false;
+    } else {
+      await pool.query('INSERT INTO post_media_comment_likes (comment_id,user_id) VALUES ($1,$2) ON CONFLICT DO NOTHING', [commentId, request.user.id]);
+      liked = true;
+    }
+    const count = await pool.query('SELECT COUNT(*)::int AS count FROM post_media_comment_likes WHERE comment_id=$1', [commentId]);
+    response.json({ ok:true, liked, likeCount:Number(count.rows[0].count) });
+  } catch (error) {
+    console.error('Post media comment like failed:', error.message);
+    response.status(500).json({ error:'Could not update comment like.' });
+  }
+});
+
 app.get('/api/posts/:postId/media/:mediaIndex/comments', requireApiAuth, async (request, response) => {
   const postId = request.params.postId;
   const mediaIndex = Number(request.params.mediaIndex);
@@ -17498,21 +17574,24 @@ app.get('/api/posts/:postId/media/:mediaIndex/comments', requireApiAuth, async (
     if (!(await postMediaExists(postId, mediaIndex))) return response.status(404).json({ error: 'Post media not found.' });
     const result = await pool.query(
       `SELECT pmc.id, pmc.user_id, pmc.parent_comment_id, pmc.body, pmc.media_data, pmc.media_type, pmc.created_at,
-              u.full_name, u.profile_photo, parent_user.full_name AS reply_to_author
+              u.full_name, u.profile_photo, parent_user.full_name AS reply_to_author,
+              (SELECT COUNT(*)::int FROM post_media_comment_likes pmcl WHERE pmcl.comment_id = pmc.id) AS like_count,
+              EXISTS (SELECT 1 FROM post_media_comment_likes pmcl WHERE pmcl.comment_id = pmc.id AND pmcl.user_id = $3) AS liked_by_me
        FROM post_media_comments pmc
        JOIN users u ON u.id = pmc.user_id
        LEFT JOIN post_media_comments parent_comment ON parent_comment.id = pmc.parent_comment_id
        LEFT JOIN users parent_user ON parent_user.id = parent_comment.user_id
        WHERE pmc.post_id = $1 AND pmc.media_index = $2
        ORDER BY pmc.created_at`,
-      [postId, mediaIndex]
+      [postId, mediaIndex, request.user.id]
     );
     response.json({ comments: result.rows.map(row => ({
       id: String(row.id), userId: String(row.user_id), author: row.full_name,
       profilePhoto: row.profile_photo || '',
       parentCommentId: row.parent_comment_id ? String(row.parent_comment_id) : null,
       replyToAuthor: row.reply_to_author || '', mediaData: row.media_data || '', mediaType: row.media_type || '',
-      body: row.body, createdAt: row.created_at
+      body: row.body, createdAt: row.created_at,
+      likeCount: Number(row.like_count || 0), likedByMe: Boolean(row.liked_by_me)
     })) });
   } catch (error) {
     console.error('Post media comments load failed:', error.message);
