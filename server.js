@@ -12069,10 +12069,10 @@ async function transcodeReelFile(reelId, inputPath, sourceMimeType) {
       '-filter_complex',
       "[0:v]split=2[vlo0][vhi0];[vlo0]scale=w='min(960,iw)':h='min(960,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2[vlo];[vhi0]scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2[vhi]",
       '-map','[vlo]','-map','0:a:0?','-threads:v','1','-c:v','libx264','-preset','veryfast','-profile:v','main','-pix_fmt','yuv420p',
-      '-b:v','320k','-maxrate','420k','-bufsize','840k','-force_key_frames','expr:gte(t,n_forced*2)',
+      '-b:v','700k','-maxrate','900k','-bufsize','1800k','-force_key_frames','expr:gte(t,n_forced*2)',
       '-c:a','aac','-b:a','64k','-ac','2','-movflags','+faststart', lowPath,
       '-map','[vhi]','-map','0:a:0?','-threads:v','1','-c:v','libx264','-preset','veryfast','-profile:v','main','-pix_fmt','yuv420p',
-      '-b:v','720k','-maxrate','900k','-bufsize','1800k','-force_key_frames','expr:gte(t,n_forced*2)',
+      '-b:v','2000k','-maxrate','2500k','-bufsize','5000k','-force_key_frames','expr:gte(t,n_forced*2)',
       '-c:a','aac','-b:a','96k','-ac','2','-movflags','+faststart', highPath
     ], { memoryPressureRatio: 0.82, memoryPollIntervalMs: 500, killGraceMs: 1000 });
     assertReelVariantMemoryAvailable('Reel thumbnail extraction');
