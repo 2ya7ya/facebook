@@ -11817,7 +11817,7 @@ async function reelViewerAccess(reelId, viewerId) {
 
 // HALO_REEL_R2_REDIRECT_V1: send the app straight to R2 (signed, short-lived URL) instead of proxying every byte.
 // Switch off without redeploying code: unset/0 the env var R2_REEL_REDIRECT.
-const r2ReelRedirectEnabled = String(process.env.R2_REEL_REDIRECT || '') === '1';
+const r2ReelRedirectEnabled = String(process.env.R2_REEL_REDIRECT || '') !== '0';
 let r2PresignClientInstance = null;
 function r2PresignClient() {
   if (!r2PresignClientInstance) {
