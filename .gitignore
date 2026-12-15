@@ -2,3 +2,12 @@ node_modules/
 .env
 .DS_Store
 npm-debug.log*
+.halo_backups*/
+.tmp-patches/
+*.bak
+*.bak-*
+server.js.*
+reels_bundle.txt
+reels_dump.txt
+tatus*
+upload/*.bak*
