@@ -13,6 +13,7 @@ const { Pool } = require('pg');
 // HALO_MULTI_MEDIA_CAPTIONS_V264P
 // HALO_R2_POST_MEDIA_V264B
 const { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
+const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const fs = require('fs');
 const os = require('os');
 const { spawn } = require('child_process');
@@ -11814,6 +11815,23 @@ async function reelViewerAccess(reelId, viewerId) {
   return {exists:true,allowed:owns||!(row.visibility==='only-me'||(row.account_private&&!row.viewer_is_friend))};
 }
 
+// HALO_REEL_R2_REDIRECT_V1: send the app straight to R2 (signed, short-lived URL) instead of proxying every byte.
+// Switch off without redeploying code: unset/0 the env var R2_REEL_REDIRECT.
+const r2ReelRedirectEnabled = String(process.env.R2_REEL_REDIRECT || '') === '1';
+let r2PresignClientInstance = null;
+function r2PresignClient() {
+  if (!r2PresignClientInstance) {
+    r2PresignClientInstance = new S3Client({
+      region: 'auto',
+      endpoint: r2Endpoint,
+      credentials: { accessKeyId: r2AccessKeyId, secretAccessKey: r2SecretAccessKey },
+      requestChecksumCalculation: 'WHEN_REQUIRED',
+      responseChecksumValidation: 'WHEN_REQUIRED'
+    });
+  }
+  return r2PresignClientInstance;
+}
+
 async function sendReelVariantRange(request, response, reelId, variantName) {
   const meta = await pool.query(
     `SELECT mime_type,byte_length,created_at,storage_key
@@ -11837,6 +11855,20 @@ async function sendReelVariantRange(request, response, reelId, variantName) {
   if (!request.headers.range && String(request.headers['if-none-match'] || '') === etag) {
     response.status(304).end();
     return true;
+  }
+  if (r2ReelRedirectEnabled && r2PostMediaEnabled && String(request.headers['x-halo-native'] || '') === '1') {
+    try {
+      const signed = await getSignedUrl(r2PresignClient(), new GetObjectCommand({
+        Bucket: r2Bucket, Key: postR2ObjectKey(storageKey), ResponseContentType: mime
+      }), { expiresIn: 900 });
+      response.removeHeader('ETag');
+      response.removeHeader('Last-Modified');
+      response.set('Cache-Control', 'private, no-store');
+      response.redirect(302, signed);
+      return true;
+    } catch (redirectError) {
+      console.error('Reel R2 redirect failed, proxying instead:', redirectError.message);
+    }
   }
   await sendPostAssetRange(request, response, storageKey, mime, 'private, max-age=31536000, immutable');
   return true;
