@@ -18613,10 +18613,35 @@ app.get('/api/story-music/:trackId/stream', requireApiAuth, async (request, resp
     const requestedRange = String(request.headers.range || '').trim();
     if (requestedRange) upstreamHeaders.Range = requestedRange;
 
-    const upstream = await fetch(
-      `https://api.audius.co/v1/tracks/${encodeURIComponent(trackId)}/stream`,
-      { headers: audiusAuthHeaders(upstreamHeaders), redirect: 'follow' }
-    );
+    // Reuse the audio address found earlier, so playing and seeking skip the lookup.
+    let upstream = null;
+    const prepared = storyMusicPreparedStreamCache.get(trackId);
+    if (prepared && prepared.expiresAt > Date.now()) {
+      const abort = new AbortController();
+      const timer = setTimeout(() => abort.abort(), 4000); // only limits the wait for a reply
+      try {
+        upstream = await fetch(prepared.url, { headers: upstreamHeaders, signal: abort.signal });
+      } catch (_) {}
+      clearTimeout(timer);
+      if (!upstream || !upstream.ok) {
+        storyMusicPreparedStreamCache.delete(trackId);
+        void upstream?.body?.cancel().catch(() => {});
+        upstream = null;
+      }
+    }
+
+    if (!upstream) {
+      upstream = await fetch(
+        `https://api.audius.co/v1/tracks/${encodeURIComponent(trackId)}/stream`,
+        { headers: audiusAuthHeaders(upstreamHeaders), redirect: 'follow' }
+      );
+      if (upstream.ok && upstream.redirected) {
+        storyMusicPreparedStreamCache.set(trackId, { url: upstream.url, expiresAt: Date.now() + 4 * 60 * 1000 });
+        if (storyMusicPreparedStreamCache.size > 200) {
+          storyMusicPreparedStreamCache.delete(storyMusicPreparedStreamCache.keys().next().value);
+        }
+      }
+    }
 
     if (!upstream.ok && upstream.status !== 206) {
       const detail = await upstream.text().catch(() => '');
@@ -18632,7 +18657,10 @@ app.get('/api/story-music/:trackId/stream', requireApiAuth, async (request, resp
     response.setHeader('Cache-Control', 'private, max-age=300');
 
     if (!upstream.body) return response.end();
-    Readable.fromWeb(upstream.body).pipe(response);
+    const audio = Readable.fromWeb(upstream.body);
+    audio.on('error', () => response.destroy());
+    response.on('close', () => audio.destroy());
+    audio.pipe(response);
   } catch (error) {
     console.error('Audius track stream failed:', error.message);
     if (!response.headersSent) response.status(502).json({ error: 'Could not play this track.' });
