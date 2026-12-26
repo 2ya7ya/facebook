@@ -18375,6 +18375,24 @@ function mapAudiusStoryTrack(track) {
   };
 }
 
+// At most two songs per artist, and never close together.
+function spreadArtists(tracks) {
+  const counts = new Map();
+  const waiting = tracks.filter(track => {
+    const count = (counts.get(track.artist) || 0) + 1;
+    counts.set(track.artist, count);
+    return count <= 2;
+  });
+  const picked = [];
+  while (waiting.length) {
+    const recent = picked.slice(-4).map(track => track.artist);
+    const next = waiting.findIndex(track => !recent.includes(track.artist));
+    if (next < 0) break; // only recently shown artists are left
+    picked.push(...waiting.splice(next, 1));
+  }
+  return picked;
+}
+
 app.get('/api/story-music/feed', requireApiAuth, async (request, response) => {
   const category = String(request.query.category || '').trim().toLowerCase();
   if (category !== 'for-you' && category !== 'trending') {
@@ -18403,13 +18421,13 @@ app.get('/api/story-music/feed', requireApiAuth, async (request, response) => {
     if (category === 'trending') {
       url = new URL('https://api.audius.co/v1/tracks/trending');
       url.searchParams.set('time', 'week');
-      url.searchParams.set('limit', '30');
+      url.searchParams.set('limit', '100');
       // Audius documents the trending list as the top 100. Rotating the offset
       // exposes different songs while staying inside that actual trending set.
       url.searchParams.set('offset', String((rotation * 29) % 71));
     } else {
       url = new URL('https://api.audius.co/v1/tracks/search');
-      url.searchParams.set('limit', '30');
+      url.searchParams.set('limit', '100');
       url.searchParams.set('sort_method', rotation % 2 === 0 ? 'recent' : 'popular');
       url.searchParams.set('offset', String((rotation * 17) % 61));
     }
@@ -18424,7 +18442,7 @@ app.get('/api/story-music/feed', requireApiAuth, async (request, response) => {
     if (!upstream.ok && category === 'for-you') {
       const fallback = new URL('https://api.audius.co/v1/tracks/trending');
       fallback.searchParams.set('time', rotation % 2 === 0 ? 'month' : 'week');
-      fallback.searchParams.set('limit', '30');
+      fallback.searchParams.set('limit', '100');
       fallback.searchParams.set('offset', String((rotation * 13) % 71));
       upstream = await fetch(fallback, {
         headers: audiusAuthHeaders({ Accept: 'application/json' })
@@ -18443,7 +18461,7 @@ app.get('/api/story-music/feed', requireApiAuth, async (request, response) => {
       : Array.isArray(payload?.tracks)
         ? payload.tracks
         : [];
-    const tracks = rawTracks.map(mapAudiusStoryTrack).filter(Boolean);
+    const tracks = spreadArtists(rawTracks.map(mapAudiusStoryTrack).filter(Boolean)).slice(0, 30);
 
     storyMusicFeedCache.set(cacheKey, tracks);
     if (storyMusicFeedCache.size > 12) {
