@@ -18393,6 +18393,28 @@ function spreadArtists(tracks) {
   return picked;
 }
 
+// Extra pages for endless scrolling: each page is a different slice of the Audius catalog.
+const STORY_MUSIC_GENRES = ['', 'Electronic', 'Hip-Hop/Rap', 'Pop', 'R&B/Soul', 'Rock', 'Latin', 'Alternative', 'House'];
+const STORY_MUSIC_TRENDING_PAGES = STORY_MUSIC_GENRES.flatMap(genre =>
+  ['week', 'month', 'year', 'allTime'].map(time => ({ genre, time })));
+
+function storyMusicPageUrl(category, page) {
+  if (category === 'for-you' && page <= 20) {
+    const url = new URL('https://api.audius.co/v1/tracks/search');
+    url.searchParams.set('limit', '100');
+    url.searchParams.set('sort_method', page % 2 ? 'popular' : 'recent');
+    url.searchParams.set('offset', String(Math.floor((page - 1) / 2) * 100));
+    return url;
+  }
+  const slice = STORY_MUSIC_TRENDING_PAGES[(category === 'for-you' ? page - 21 : page - 1)];
+  if (!slice) return null;
+  const url = new URL('https://api.audius.co/v1/tracks/trending');
+  url.searchParams.set('time', slice.time);
+  url.searchParams.set('limit', '100');
+  if (slice.genre) url.searchParams.set('genre', slice.genre);
+  return url;
+}
+
 app.get('/api/story-music/feed', requireApiAuth, async (request, response) => {
   const category = String(request.query.category || '').trim().toLowerCase();
   if (category !== 'for-you' && category !== 'trending') {
@@ -18402,23 +18424,28 @@ app.get('/api/story-music/feed', requireApiAuth, async (request, response) => {
   // Rotate the discovery window every five minutes. Trending always comes from
   // Audius' real /tracks/trending list; For you rotates recent/popular discovery.
   const rotation = Math.floor(Date.now() / STORY_MUSIC_FEED_ROTATION_MS);
-  const cacheKey = `${category}:${rotation}`;
+  const page = Math.max(0, Math.floor(Number(request.query.page) || 0));
+  const hasMore = Boolean(storyMusicPageUrl(category, page + 1));
+  const cacheKey = `${category}:${rotation}:${page}`;
   const cached = storyMusicFeedCache.get(cacheKey);
   if (cached) {
     try {
       const tracks = await musicTracksWithSavedState(request.user.id, cached);
       tracks.slice(0, 8).forEach(track => { void warmStoryMusicStream(track.id); });
       response.setHeader('Cache-Control', 'private, max-age=60');
-      return response.json({ tracks, category, cached: true });
+      return response.json({ tracks, category, hasMore, cached: true });
     } catch (error) {
       console.error('Story music feed saved-state lookup failed:', error.message);
-      return response.json({ tracks: cached, category, cached: true });
+      return response.json({ tracks: cached, category, hasMore, cached: true });
     }
   }
 
   try {
     let url;
-    if (category === 'trending') {
+    if (page > 0) {
+      url = storyMusicPageUrl(category, page);
+      if (!url) return response.json({ tracks: [], category, hasMore: false });
+    } else if (category === 'trending') {
       url = new URL('https://api.audius.co/v1/tracks/trending');
       url.searchParams.set('time', 'week');
       url.searchParams.set('limit', '100');
@@ -18464,7 +18491,7 @@ app.get('/api/story-music/feed', requireApiAuth, async (request, response) => {
     const tracks = spreadArtists(rawTracks.map(mapAudiusStoryTrack).filter(Boolean)).slice(0, 30);
 
     storyMusicFeedCache.set(cacheKey, tracks);
-    if (storyMusicFeedCache.size > 12) {
+    if (storyMusicFeedCache.size > 200) {
       const oldestKey = storyMusicFeedCache.keys().next().value;
       if (oldestKey) storyMusicFeedCache.delete(oldestKey);
     }
@@ -18472,10 +18499,10 @@ app.get('/api/story-music/feed', requireApiAuth, async (request, response) => {
     try {
       const tracksWithSaved = await musicTracksWithSavedState(request.user.id, tracks);
       tracksWithSaved.slice(0, 8).forEach(track => { void warmStoryMusicStream(track.id); });
-      response.json({ tracks: tracksWithSaved, category, cached: false });
+      response.json({ tracks: tracksWithSaved, category, hasMore, cached: false });
     } catch (savedError) {
       console.error('Story music feed saved-state lookup failed:', savedError.message);
-      response.json({ tracks, category, cached: false });
+      response.json({ tracks, category, hasMore, cached: false });
     }
   } catch (error) {
     console.error('Audius music feed failed:', category, error.message);
